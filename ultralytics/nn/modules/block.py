@@ -865,58 +865,85 @@ class C2fCIB(C2f):
 
 class Attention(nn.Module):
     """
-    Attention module that performs self-attention on the input tensor.
+    Attention module with dual-branch architecture.
 
     Args:
         dim (int): The input tensor dimension.
-        num_heads (int): The number of attention heads.
-        attn_ratio (float): The ratio of the attention key dimension to the head dimension.
+        num_heads (int): The number of attention heads (unused in this implementation).
+        attn_ratio (float): The ratio of the attention key dimension to the head dimension (unused in this implementation).
 
     Attributes:
-        num_heads (int): The number of attention heads.
-        head_dim (int): The dimension of each attention head.
-        key_dim (int): The dimension of the attention key.
-        scale (float): The scaling factor for the attention scores.
-        qkv (Conv): Convolutional layer for computing the query, key, and value.
-        proj (Conv): Convolutional layer for projecting the attended values.
-        pe (Conv): Convolutional layer for positional encoding.
+        dim (int): The input tensor dimension.
+        branch2_conv (Conv): 3x3 convolution layer for branch 2.
+        proj (Conv): 1x1 convolution to project concatenated features back to original dimension.
     """
 
     def __init__(self, dim, num_heads=8, attn_ratio=0.5):
-        """Initializes multi-head attention module with query, key, and value convolutions and positional encoding."""
+        """Initializes dual-branch attention module with average pooling and window-based processing."""
         super().__init__()
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
-        self.key_dim = int(self.head_dim * attn_ratio)
-        self.scale = self.key_dim**-0.5
-        nh_kd = self.key_dim * num_heads
-        h = dim + nh_kd * 2
-        self.qkv = Conv(dim, h, 1, act=False)
-        self.proj = Conv(dim, dim, 1, act=False)
-        self.pe = Conv(dim, dim, 3, 1, g=dim, act=False)
+        self.dim = dim
+        # Branch 2: 3x3 depthwise convolution for each window
+        self.branch2_conv = Conv(dim, dim, 3, 1, g=dim, act=True)  # DW Conv
+        # Projection layer: branch1 (C) + branch2 (C) = 2C
+        self.proj = Conv(dim * 2, dim, 1, act=False)
 
     def forward(self, x):
         """
-        Forward pass of the Attention module.
+        Forward pass of the Attention module with dual-branch architecture using broadcasting.
 
         Args:
-            x (torch.Tensor): The input tensor.
+            x (torch.Tensor): The input tensor of shape (B, C, H, W).
 
         Returns:
-            (torch.Tensor): The output tensor after self-attention.
+            (torch.Tensor): The output tensor after dual-branch processing.
         """
         B, C, H, W = x.shape
-        N = H * W
-        qkv = self.qkv(x)
-        q, k, v = qkv.view(B, self.num_heads, self.key_dim * 2 + self.head_dim, N).split(
-            [self.key_dim, self.key_dim, self.head_dim], dim=2
-        )
-
-        attn = (q.transpose(-2, -1) @ k) * self.scale
-        attn = attn.softmax(dim=-1)
-        x = (v @ attn.transpose(-2, -1)).view(B, C, H, W) + self.pe(v.reshape(B, C, H, W))
-        x = self.proj(x)
-        return x
+        
+        # Branch 1: Direct average pooling
+        branch1 = F.adaptive_avg_pool2d(x, (1, 1))  # (B, C, 1, 1)
+        
+        # Branch 2: Window-based processing with broadcasting
+        h_half, w_half = H // 2, W // 2
+        
+        # Split the feature map into 4 windows
+        windows = [
+            x[:, :, :h_half, :w_half],      # top_left (B, C, H/2, W/2)
+            x[:, :, :h_half, w_half:],      # top_right (B, C, H/2, W/2)
+            x[:, :, h_half:, :w_half],      # bottom_left (B, C, H/2, W/2)
+            x[:, :, h_half:, w_half:],      # bottom_right (B, C, H/2, W/2)
+        ]
+        
+        # Process each window with H/W pooling + broadcasting + attention + 3x3 DW Conv
+        window_features = []
+        for window in windows:
+            # H pooling: (B, C, H/2, W/2) -> (B, C, H/2, 1)
+            h_pool = torch.mean(window, dim=3, keepdim=True)
+            # W pooling: (B, C, H/2, W/2) -> (B, C, 1, W/2)
+            w_pool = torch.mean(window, dim=2, keepdim=True)
+            
+            # Broadcasting add: (B, C, H/2, 1) + (B, C, 1, W/2) -> (B, C, H/2, W/2)
+            pooled = h_pool + w_pool
+            
+            # Attention: element-wise multiply with original window
+            pooled = torch.sigmoid(pooled) * window  # (B, C, H/2, W/2) * (B, C, H/2, W/2)
+            
+            # 3x3 DW Conv
+            pooled = self.branch2_conv(pooled)  # (B, C, H/2, W/2)
+            window_features.append(pooled)
+        
+        # Concat windows back to spatial layout (no upsampling)
+        top = torch.cat([window_features[0], window_features[1]], dim=3)     # (B, C, H/2, W)
+        bottom = torch.cat([window_features[2], window_features[3]], dim=3)  # (B, C, H/2, W)
+        branch2 = torch.cat([top, bottom], dim=2)  # (B, C, H, W)
+        
+        # Concat branch1 and branch2 along channel dimension
+        # Use broadcasting: (B, C, 1, 1) broadcasts to (B, C, H, W)
+        output = torch.cat([branch1.expand_as(branch2), branch2], dim=1)  # (B, 2C, H, W)
+        
+        # Project back to C channels
+        output = self.proj(output)  # (B, C, H, W)
+        
+        return output
 
 
 class PSABlock(nn.Module):
